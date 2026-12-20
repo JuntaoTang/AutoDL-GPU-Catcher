@@ -16,6 +16,12 @@ If step 2 only shows source code, copy all of it, open the Tampermonkey dashboar
 
 If the button does not appear, enable **Allow user scripts** or **Developer mode** as prompted by Tampermonkey, then refresh the page.
 
+## GPU-free keepalive
+
+Keepalive is off by default. In **保活**, select the containers and a shutdown threshold of 1–13 days (default 13), then confirm the charges. The script starts eligible containers one at a time without a GPU. After at least 60 seconds of confirmed uptime, it checks that the same GPU-free session is still running before requesting shutdown.
+
+**GPU-free sessions incur charges.** Stay signed in, keep the tab open and keep the computer awake. If the script is interrupted or shows **需核对**, check the instance in the console. See the [setup guide in Chinese](QUICKSTART.zh-CN.md#为已关机的实例设置保活).
+
 ## Usage
 
 - **Start an existing instance (抢开机):** Select your instances and start the task. Instances running without a GPU are shut down before attempting GPU startup.

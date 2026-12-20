@@ -14,7 +14,8 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
     const errors = [], calls = [], notifications = [];
     let rows = [{ uuid: 'existing-1', name: '我的无卡实例', snapshot_gpu_alias_name: 'RTX 4090D', machine_id: 'original', region_sign: 'west1', expand_data_disk_size: 0, status: 'running', start_mode: 'non_gpu', req_gpu_amount: 1 },
-      { uuid: 'shutdown-2', name: '已关机实例', snapshot_gpu_alias_name: 'A100-SXM4-80GB', status: 'shutdown', start_mode: 'gpu', req_gpu_amount: 2 }];
+      { uuid: 'shutdown-2', name: '已关机实例', snapshot_gpu_alias_name: 'A100-SXM4-80GB', status: 'shutdown', start_mode: 'gpu', req_gpu_amount: 2,
+        stopped_at: new Date(Date.now() - 14 * 86_400_000).toISOString() }];
     let createCount = 0, cloneCount = 0;
     await context.exposeFunction('recordNotification', data => notifications.push(data));
     await context.addInitScript(() => {
@@ -37,8 +38,17 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
       let data;
       switch (url.pathname) {
         case '/api/v1/instance': data = { list: rows, result_total: rows.length, page_size: 90 }; break;
-        case '/api/v1/instance/power_off': rows.find(r => r.uuid === body.instance_uuid).status = 'shutdown'; data = null; break;
-        case '/api/v1/instance/power_on': Object.assign(rows.find(r => r.uuid === body.instance_uuid), { status: 'running', start_mode: 'gpu' }); data = null; break;
+        case '/api/v1/instance/power_off':
+        case '/api/v1/instance/power_on': {
+          const row = rows.find(r => r.uuid === body.instance_uuid);
+          // 使用触发请求的页面时钟，模拟时间快进和刷新后仍能核对同一次启动。
+          const at = await request.frame().evaluate(() => new Date().toISOString());
+          row.status_at = at;
+          if (url.pathname.endsWith('power_on')) {
+            Object.assign(row, { status: 'running', start_mode: body.payload || 'gpu', started_at: at });
+          } else Object.assign(row, { status: 'shutdown', stopped_at: at });
+          data = null; break;
+        }
         case '/api/v1/instance/snapshot': data = { expand_data_disk_size: 0,
           machine_info_snapshot: { gpu_name: 'RTX 4090D', max_instance_disk_size: 100 * 1024 ** 3 },
           image: { image_type: 'public', image_name: 'base-1', chip_corp: 'nvidia', cpu_arch: 'x86', cuda_version: '12.4' } }; break;
@@ -81,6 +91,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     await page.clock.install();
     await page.goto('https://www.autodl.com/console/instance/list');
     const state = fresh(); state.settings.sound = false;
+    delete state.keepers; // 兼容原版已安装用户未配置保活的存储。
     await page.evaluate(s => localStorage.setItem('mock-gm-autodl-helper-v1', JSON.stringify(s)), state);
     await page.addScriptTag({ content: script });
     const host = page.locator('#autodl-helper-host');
@@ -242,8 +253,66 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     await Promise.all([page.addScriptTag({ content: script }), second.addScriptTag({ content: script })]);
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).tasks.find(t => t.id === 'concurrent')?.instanceUuid);
     assert.equal(createCount, 3);
+    await advance(11000);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).tasks.every(t => t.status === 'success'));
+    await second.close();
+
+    // 默认关闭。仅查看、刷新列表或取消确认时，关机满 14 天的实例也不能启动。
+    const target = rows.find(row => row.uuid === 'shutdown-2');
+    const powerCalls = () => calls.filter(([url, body]) => url.includes('/instance/power_') && body.instance_uuid === target.uuid);
+    const keeper = host.locator('.keeper-view');
+    const openKeeper = async () => {
+      await host.locator('button.launcher').click();
+      await host.getByRole('button', { name: '保活', exact: true }).click();
+      await page.clock.runFor(300);
+    };
+    await openKeeper();
+    assert.equal(await keeper.getByLabel('连续关机天数').inputValue(), '13');
+    await keeper.getByRole('button', { name: '刷新列表' }).click();
+    await page.clock.runFor(300);
+    const choice = keeper.getByRole('checkbox', { name: /已关机实例/ });
+    assert.equal(await choice.isChecked(), false);
+    await choice.check();
+    await page.screenshot({ path: path.join(__dirname, '../.research/ui-keeper.png') });
+    const enable = keeper.getByRole('button', { name: '启用保活', exact: true });
+    let warning;
+    page.once('dialog', dialog => { warning = dialog.message(); return dialog.dismiss(); });
+    await enable.click();
+    assert.match(warning, /无卡/);
+    assert.match(warning, /费/);
+    await advance(11000);
+    assert.deepEqual(powerCalls(), []);
+
+    // 明确启用后仅无卡开机一次。确认运行后，保持未满 60 秒不能关机。
+    page.once('dialog', dialog => dialog.accept());
+    await enable.click();
+    await advance(11000);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).keepers?.[0]?.cycle?.uuid === 'shutdown-2');
+    await advance(11000);
+    assert.deepEqual(powerCalls(), [['/api/v1/instance/power_on', { instance_uuid: target.uuid, payload: 'non_gpu' }]]);
+    await advance(30000);
+    assert.equal(target.status, 'running');
+
+    // 刷新后继续收尾，下一轮重新检查时关机时间已经更新。
+    await page.reload(); await page.addScriptTag({ content: script });
+    await openKeeper();
+    assert.equal(await choice.isChecked(), true);
+    await advance(35000);
+    await advance(11000);
+    await page.waitForFunction(() => {
+      const saved = JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).keepers[0];
+      return saved.enabled && !saved.cycle;
+    });
+    assert.equal(target.status, 'shutdown');
+    assert.ok(Date.parse(target.stopped_at) - Date.parse(target.started_at) >= 60000);
+    await advance(3601000);
+    assert.equal(powerCalls().length, 2);
+    assert.deepEqual(powerCalls()[1], ['/api/v1/instance/power_off', { instance_uuid: target.uuid }]);
+    await keeper.getByRole('button', { name: '停止保活', exact: true }).click();
+    await page.waitForFunction(() => !JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).keepers?.some(k => k.enabled));
+    assert.equal(createCount, 3); assert.equal(cloneCount, 1);
     assert.deepEqual(errors, []);
-    console.log('PASS: 地区优先流程、关联 GPU 筛选和重置、油猴面板、无卡转 GPU、双任务、刷新恢复、多标签页共享及通知');
+    console.log('PASS: 地区优先流程、关联 GPU 筛选和重置、油猴面板、无卡转 GPU、双任务、刷新恢复、多标签页共享、通知及无卡保活');
     await context.close();
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
