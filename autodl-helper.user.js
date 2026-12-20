@@ -5,7 +5,7 @@
 // @homepageURL  https://github.com/JuntaoTang/AutoDL-GPU-Catcher
 // @supportURL   https://github.com/JuntaoTang/AutoDL-GPU-Catcher/issues
 // @updateURL    none
-// @description  多实例抢开机、多任务抢新实例、刷新恢复和可选 Server酱通知
+// @description  抢开机、抢新实例、克隆与普通容器无卡保活，支持刷新恢复和可选通知
 // @match        https://www.autodl.com/*
 // @run-at       document-idle
 // @grant        GM_getValue
@@ -30,7 +30,7 @@
   const awaitingReconciliation = t => t?.status === 'cancelled' && !!t.intent;
   const monitored = t => active(t) || awaitingReconciliation(t);
   const uid = () => globalThis.crypto.randomUUID();
-  const fresh = () => ({ version: 1, nextCycleAt: 0, settings: { ...DEFAULT_SETTINGS }, tasks: [], events: [], logs: [] });
+  const fresh = () => ({ version: 1, nextCycleAt: 0, settings: { ...DEFAULT_SETTINGS }, tasks: [], events: [], logs: [], keepers: [] });
   const clone = x => JSON.parse(JSON.stringify(x));
   // 只有确认未受理的前置校验错误，才允许清除创建意图并再次下单。
   const rejectedCodes = new Set(['AuthorizeFailed', 'AccountChanged', 'TORecharge', 'TORealName', 'MachineGpuNumUpdateFailed']);
@@ -234,7 +234,10 @@
       machine_tag_name: [], mount_net_disk: false, cpu_arch: [], chip_corp: [],
       instance_disk_size_order: '', date_range: '', date_from: '', date_to: '', pay_price_order: '', gpu_idle_type: ''
     }, account); }
-    powerOn(uuid, account) { return this.call('/api/v1/instance/power_on', { instance_uuid: uuid }, account); }
+    powerOn(uuid, account, payload) {
+      if (payload !== undefined && payload !== 'non_gpu') throw new ApiError('开机方式无效', 'InvalidMode');
+      return this.call('/api/v1/instance/power_on', { instance_uuid: uuid, payload }, account);
+    }
     powerOff(uuid, account) { return this.call('/api/v1/instance/power_off', { instance_uuid: uuid }, account); }
     async quote(task, machine) {
       const payload = task.kind === 'clone' ? clonePayload(task, machine) : createPayload(task, machine);
@@ -251,6 +254,58 @@
     regions(account) { return this.call('/api/v1/region/list', undefined, account); }
     retryClone(uuid, account) { return this.call('/api/v1/instance/clone/retry', { instance_uuid: uuid }, account); }
     init(uuid, account) { return this.call('/api/v1/instance/init', { instance_uuid: uuid }, account); }
+  }
+  // 保活只处理正常关机的普通容器。控制台时间可能是 ISO 文本或可空时间对象。
+  const HOUR = 3_600_000, DAY = 24 * HOUR, POWER_TIMEOUT = 180_000, CLOCK_SKEW = 30_000;
+  const validDays = days => Number.isInteger(days) && days >= 1 && days <= 13;
+  const ordinary = uuid => typeof uuid === 'string' && !!uuid.trim() && !uuid.startsWith('pro-');
+  function instanceTime(raw) {
+    if (raw && typeof raw === 'object') raw = raw.Valid === false ? null : raw.Time;
+    if (typeof raw !== 'string') return 0;
+    const parts = /^(\d{4}-\d\d-\d\d)[T ]([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)?$/.exec(raw);
+    if (!parts) return 0;
+    const date = new Date(parts[1]);
+    if (!Number.isFinite(+date) || date.toISOString().slice(0, 10) !== parts[1]) return 0;
+    const ms = Date.parse(raw.replace(' ', 'T') + (parts[4] ? '' : '+08:00'));
+    return ms > 0 ? ms : 0;
+  }
+  function keeperInfo(row, days, now = Date.now()) {
+    const eligible = ordinary(row?.uuid) && row.status === 'shutdown';
+    const stoppedAt = eligible ? Math.max(instanceTime(row.status_at), instanceTime(row.stopped_at)) : 0;
+    return { stoppedAt, due: validDays(days) && stoppedAt > 0 && now - stoppedAt >= days * DAY };
+  }
+  const getKeeper = (s, account) => s.keepers?.find(k => k.account === account);
+  const keeperBusy = (k, uuid) => !!uuid && (k?.cycle?.uuid === uuid || ((k?.enabled || k?.error) && k.uuids.includes(uuid)));
+  const hasGpuTask = (s, account, uuid, name) => s.tasks.some(t => active(t) && t.account === account &&
+    (t.instanceUuid === uuid || t.sourceUuid === uuid || (name && t.marker === name && !t.instanceUuid)));
+
+  function setKeeper(s, account, uuids, days) {
+    if (!account) throw new Error('请登录 AutoDL');
+    if (!validDays(days)) throw new Error('连续关机天数须为 1 到 13 的整数');
+    if (!Array.isArray(uuids) || !uuids.length || !uuids.every(ordinary)) throw new Error('请选择普通容器实例');
+    if (uuids.some(uuid => hasGpuTask(s, account, uuid))) throw new Error('所选实例正在抢卡或克隆，不能同时保活');
+    const old = getKeeper(s, account);
+    if (old?.error) throw new Error('请先核对异常实例并解除保护');
+    if (old?.cycle || old?.enabled) throw new Error('请先停止当前保活并等待本轮结束');
+    s.keepers = (s.keepers || []).filter(k => k !== old);
+    s.keepers.push({ id: uid(), account, enabled: true, days, uuids: [...new Set(uuids)],
+      nextAt: 0, cycle: null, message: '已启用，等待首次检查' });
+  }
+  function disableKeeper(s, account) {
+    const k = getKeeper(s, account);
+    if (!k?.enabled) return;
+    k.enabled = false;
+    k.message = k.cycle ? '已停止后续保活，本轮仍将核实并关机，请保持页面打开' : '保活已停止';
+  }
+  function keeperSession(row, cycle, now) {
+    if (row.status !== 'running' || row.start_mode !== 'non_gpu' || row.is_non_gpu === false || row.payload === 'gpu')
+      throw new Error('无法确认无卡运行模式');
+    const startedAt = instanceTime(row.started_at), statusAt = instanceTime(row.status_at);
+    const stamp = startedAt || statusAt;
+    if (!stamp || stamp < cycle.requestedAt - CLOCK_SKEW || stamp > now + CLOCK_SKEW ||
+        instanceTime(row.stopped_at) > cycle.stoppedAt)
+      throw new Error('无法确认本轮启动时间');
+    return [startedAt, statusAt].join('/');
   }
   // 任务状态机
   class Engine {
@@ -315,6 +370,9 @@
             await this.message(id, `创建结果待核对，持续查找实例 ${t.marker}，不会重复下单`); return;
           } else {
             if (t.kind === 'clone') {
+              if (keeperBusy(getKeeper(this.read(), t.account), t.sourceUuid)) {
+                await this.message(id, '克隆源受保活保护，请先到保活页核对实例'); return;
+              }
               const source = rows.find(r => r.uuid === t.sourceUuid);
               if (!source) { await this.message(id, '等待源实例出现，未创建新实例'); return; }
               if (!shutdownStates.has(source.status)) {
@@ -361,6 +419,9 @@
             return;
           }
         }
+        if (keeperBusy(getKeeper(this.read(), t.account), t.instanceUuid)) {
+          await this.message(id, '保活保护中，请先到保活页核对实例'); return;
+        }
         const row = rows.find(r => r.uuid === t.instanceUuid);
         if (!row) { await this.message(id, '等待实例出现在列表中；请确认实例未被释放'); return; }
         if (t.kind === 'clone' && row.status === 'created_clone_failed') {
@@ -403,7 +464,123 @@
         await this.handleError(id, error);
       }
     }
-    async tick() {
+    // 每次只推进一个阶段。写入操作意图后才发送电源请求，刷新不重放。
+    async keeperStep(account) {
+      const plan = getKeeper(this.read(), account);
+      if (!plan || (!plan.enabled && !plan.cycle) || plan.nextAt > this.now()) return;
+      const cycle = plan.cycle;
+      const save = (change, log = false) => this.update(s => {
+        const k = getKeeper(s, account);
+        if (k?.id !== plan.id || (!k.enabled && !k.cycle) || k.cycle?.phase !== cycle?.phase) return false;
+        k.readErrors = 0;
+        if (change(k, s) === false) return false;
+        if (log) appendLog(s, this.now(), '保活 · ' + k.message);
+        return true;
+      });
+      const pause = (message, delay) => save(k => { k.message = message; k.nextAt = this.now() + delay; });
+      const list = async () => {
+        const rows = await this.api.instances(account);
+        if (new Set(rows.map(r => r.uuid)).size !== rows.length) throw new Error('实例列表存在重复记录');
+        return rows;
+      };
+      const busy = rows => rows.some(r => r.status === 'running' && r.start_mode === 'non_gpu');
+      let writing = false;
+      try {
+        if (!validDays(plan.days) || !plan.uuids.length || !plan.uuids.every(ordinary))
+          throw new Error('保活设置无效');
+        if (cycle?.phase === 'submitting') throw new Error('页面中断，无卡开机请求未确认');
+        const rows = await list(), now = this.now();
+        if (!cycle) {
+          const targets = rows.filter(r => plan.uuids.includes(r.uuid));
+          const missing = plan.uuids.length - targets.length;
+          const checks = targets.map(r => ({ uuid: r.uuid, status: r.status, ...keeperInfo(r, plan.days, now) }));
+          const invalid = missing + checks.filter(r => r.status === 'shutdown' && (!r.stoppedAt || r.stoppedAt > now + CLOCK_SKEW)).length;
+          const target = checks.filter(r => r.due).sort((a, b) => a.stoppedAt - b.stoppedAt)[0];
+          if (!target) {
+            await pause(invalid ? '已跳过 ' + invalid + ' 台缺失或关机时间异常的实例，请检查控制台' : '没有到期实例', HOUR);
+            return;
+          }
+          if (busy(rows)) { await pause('已有无卡实例运行，稍后再检查', 300_000); return; }
+          const latest = await list(), uuid = target.uuid;
+          const selected = latest.find(r => r.uuid === uuid);
+          const check = keeperInfo(selected, plan.days, this.now());
+          if (busy(latest) || !check.due || check.stoppedAt !== target.stoppedAt) {
+            await pause('实例状态已变化，本轮跳过', 60_000); return;
+          }
+          writing = await save((k, s) => {
+            if (hasGpuTask(s, account, uuid, selected.name)) {
+              k.message = '实例有冲突任务，请先取消抢卡或停止保活'; k.nextAt = this.now() + 60_000;
+              return false;
+            }
+            k.cycle = { uuid, phase: 'submitting', requestedAt: this.now(), stoppedAt: target.stoppedAt };
+            k.message = uuid + ' · 等待无卡开机'; k.nextAt = 0;
+          }, true);
+          if (!writing) return;
+          await this.api.powerOn(uuid, account, 'non_gpu');
+          await this.update(s => {
+            const k = getKeeper(s, account);
+            if (k?.id === plan.id && k.cycle?.phase === 'submitting') {
+              k.cycle.phase = 'starting'; k.nextAt = this.now() + 5_000;
+            }
+          });
+          return;
+        }
+        const { uuid, phase } = cycle;
+        const row = rows.find(r => r.uuid === uuid);
+        if (!row || !plan.uuids.includes(uuid)) throw new Error('保活目标缺失');
+        if (phase === 'starting') {
+          if (now - cycle.requestedAt > POWER_TIMEOUT) throw new Error('等待无卡开机超时');
+          if (row.status !== 'running') {
+            if (shutdownStates.has(row.status) && keeperInfo(row, plan.days, now).stoppedAt !== cycle.stoppedAt)
+              throw new Error('等待启动时关机记录已改变');
+            await pause('等待无卡开机', 10_000); return;
+          }
+          const sessionKey = keeperSession(row, cycle, now);
+          await save(k => {
+            Object.assign(k.cycle, { phase: 'holding', sessionKey, confirmedAt: now });
+            k.nextAt = now + 60_000; k.message = uuid + ' · 已确认无卡运行，60 秒后复核并关机';
+          }, true);
+        } else if (phase === 'holding') {
+          if (!Number.isFinite(cycle.confirmedAt) || now < cycle.confirmedAt + 60_000 || now - cycle.confirmedAt > 60_000 + POWER_TIMEOUT)
+            throw new Error('计时异常或页面暂停过久，无法确认连续运行');
+          if (keeperSession(row, cycle, now) !== cycle.sessionKey) throw new Error('实例已重新启动，取消关机');
+          writing = await save((k, s) => {
+            if (hasGpuTask(s, account, uuid, row.name)) throw new Error('实例正在抢卡或克隆');
+            Object.assign(k.cycle, { phase: 'stopping', offAt: this.now() });
+            k.nextAt = this.now() + 5_000; k.message = uuid + ' · 等待确认关机';
+          }, true);
+          if (writing) await this.api.powerOff(uuid, account);
+        } else if (phase === 'stopping') {
+          if (row.status === 'shutdown') {
+            const { stoppedAt } = keeperInfo(row, plan.days, now);
+            if (stoppedAt <= cycle.stoppedAt || stoppedAt < cycle.offAt - CLOCK_SKEW || stoppedAt > now + CLOCK_SKEW)
+              throw new Error('未确认关机时间更新');
+            await save(k => {
+              k.cycle = null; k.nextAt = 0; k.message = uuid + ' · 已确认关机，保活完成';
+              k.lastSuccessAt = now;
+            }, true);
+          } else if (now - cycle.offAt > POWER_TIMEOUT) throw new Error('等待关机超时');
+          else await pause('等待确认关机', 10_000);
+        } else throw new Error('无法识别保活进度');
+      } catch (error) {
+        await this.update(s => {
+          const k = getKeeper(s, account);
+          if (k?.id !== plan.id || (!k.enabled && !k.cycle)) return;
+          if (!writing && /^(NetworkError|HTTP(?:408|429|5\d\d))$/.test(error.code) && (k.readErrors || 0) < 2) {
+            k.readErrors = (k.readErrors || 0) + 1;
+            k.message = '实例查询暂时失败，将重试（' + k.readErrors + '/2）';
+            k.nextAt = this.now() + 10_000; return;
+          }
+          const reason = writing ? '电源请求结果未确认' : error.message;
+          k.message = (k.cycle ? k.cycle.uuid + ' · ' : '') + reason + '。已停用，请核对实例状态和计费。';
+          k.enabled = false; k.cycle = null; k.error = true;
+          appendLog(s, this.now(), '保活 · ' + k.message);
+        });
+      }
+    }
+    async tick(account, runTasks = true) {
+      if (account) await this.keeperStep(account);
+      if (!runTasks) return;
       // 每个目标一轮最多一个写请求，独立完成；顺序提交避免库存和创建请求互相竞争。
       for (const t of this.read().tasks.filter(monitored)) await this.step(t.id);
     }
@@ -431,7 +608,8 @@
   }
   // 无需构建即可在 Node 中测试业务逻辑；浏览器执行从此处开始。
   if (typeof module === 'object' && module.exports) {
-    module.exports = { VERSION, NAME, DEFAULT_SETTINGS, Api, ApiError, Engine, fresh, compareVersion, matchesMachine, sortMachines, createPayload,
+    module.exports = { VERSION, NAME, DEFAULT_SETTINGS, Api, ApiError, Engine, fresh, getKeeper, setKeeper, disableKeeper, keeperInfo,
+      compareVersion, matchesMachine, sortMachines, createPayload,
       cloneSourceConfig, cloneTargetConfig, clonePayload, cloneDataReady, applyCloneFilters,
       groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning, serverChanUrl, validateNew, canRemoveTask, removeTask, priceRange, matchesPrice }; return;
   }
@@ -515,13 +693,21 @@
     try {
       await navigator.locks.request(`${KEY}-runner`, { ifAvailable: true }, async lock => {
         runner = !!lock; renderTasks(); if (!lock) return;
-        if ((read().nextCycleAt || 0) > Date.now()) return;
-        await update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
-        await engine.tick(); await dispatchEvents();
-        await update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
+        const login = session(), account = login.token && login.account, state = read();
+        const runTasks = (state.nextCycleAt || 0) <= Date.now();
+        const schedule = () => update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
+        if (runTasks) await schedule();
+        await engine.tick(account, runTasks);
+        if (runTasks) { await dispatchEvents(); await schedule(); }
       });
     } catch (error) { notice(error.message); }
-    finally { busy = false; loopTimer = setTimeout(loop, Math.max(MIN_INTERVAL_SECONDS, Number(read().settings.intervalSeconds) || DEFAULT_SETTINGS.intervalSeconds) * 1000); }
+    finally {
+      busy = false;
+      const state = read(), k = getKeeper(state, session().account);
+      const interval = Math.max(MIN_INTERVAL_SECONDS, Number(state.settings.intervalSeconds) || DEFAULT_SETTINGS.intervalSeconds);
+      const gpuWait = state.nextCycleAt > Date.now() ? state.nextCycleAt - Date.now() : interval * 1000;
+      loopTimer = setTimeout(loop, k?.cycle || k?.enabled ? Math.min(gpuWait, 10_000) : gpuWait);
+    }
   }
 
   // 界面
@@ -578,10 +764,10 @@
     for (const [key, view] of Object.entries(views)) view.hidden = key !== name;
     for (const b of tabs.children) b.classList.toggle('selected', b.dataset.name === name);
     renderTasks();
-    if (name === 'existing') autoLoad('instances', loadInstances, 0);
+    if (name === 'existing' || name === 'keeper') autoLoad('instances', loadInstances, 0);
     if (name === 'new' && !regionsLoaded) autoLoad('regions', loadRegions, 0);
   }
-  for (const [name, title] of [['tasks', '任务'], ['existing', '抢开机'], ['new', '抢新实例'], ['settings', '设置'], ['logs', '日志']]) {
+  for (const [name, title] of [['tasks', '任务'], ['existing', '抢开机'], ['new', '抢新实例'], ['keeper', '保活'], ['settings', '设置'], ['logs', '日志']]) {
     const b = button(title, () => show(name)); b.dataset.name = name; tabs.append(b);
     views[name] = el('div', { hidden: name !== 'tasks' });
   }
@@ -596,6 +782,7 @@
     launcher.textContent = `AutoDL 抢卡 · ${count} 待完成`;
     statusLine.textContent = !session().token ? '等待登录；已保存的任务继续保留' :
       `${count} 个任务待完成 · ${runner ? '此页面执行监控' : '等待执行轮次 / 其他页面监控'} · ${s.settings.intervalSeconds} 秒间隔`;
+    renderKeeper(s, account);
     views.tasks.replaceChildren(el('p', { class: 'muted' }, '两种模式独立完成。创建请求发出后，取消任务不会撤回请求或关闭实例。'));
     if (!current.length) views.tasks.append(el('p', {}, '还没有任务。选择“抢开机”或“抢新实例”开始。'));
     for (const t of current) {
@@ -655,13 +842,15 @@
       }
     }, delay));
   }
-  let regionsLoaded = false, instancesGeneration = 0;
+  let regionsLoaded = false, instancesGeneration = 0, instancesAccount = '', instanceRows = [];
   const instanceList = el('div'), selectedInstances = new Map();
   async function loadInstances() {
     const generation = ++instancesGeneration, account = session().account;
     const rows = await api.instances(account);
     if (generation !== instancesGeneration || account !== session().account) return;
-    const previouslySelected = new Set(selectedInstances.keys());
+    const previouslySelected = new Set(instancesAccount === account ? selectedInstances.keys() : []);
+    instancesAccount = account; instanceRows = rows;
+    if (!views.keeper.hidden) drawKeeperRows();
     instanceList.replaceChildren(); selectedInstances.clear();
     for (const r of rows) {
       if (previouslySelected.has(r.uuid)) selectedInstances.set(r.uuid, r);
@@ -691,8 +880,10 @@
       const account = session().account;
       if (!account) throw new Error('请先登录 AutoDL');
       const rows = [...selectedInstances.values()];
+      if (instancesAccount !== account) throw new Error('账号已变化，请重新选择实例');
       const targetFilters = existingMode.value === 'clone' ? readCloneFilters() : null;
       await update(s => { for (const r of rows) {
+        if (keeperBusy(getKeeper(s, account), r.uuid)) throw new Error('保活保护中，请先到保活页核对实例');
         if (s.tasks.some(t => t.account === account && active(t) && (t.sourceUuid || t.instanceUuid) === r.uuid)) continue;
         const id = uid(), cloning = existingMode.value === 'clone';
         s.tasks.push({ id, kind: existingMode.value, name: `${cloning ? '克隆：' : ''}${r.name || r.uuid}`, account,
@@ -952,6 +1143,96 @@
     el('div', { class: 'grid' }, label('克隆主机可扩容容量至少（GB）', cloneMinExpand), label('克隆实际额外扩容（GB）', cloneExpand)),
     el('p', { class: 'muted' }, '始终复制系统盘和数据盘。若所选扩容小于完整复制所需容量，会自动提高目标盘容量。')));
   updateCloneDriverMode();
+
+  // 勾选只保留在表单内。确认启用时才写入当前账号的计划。
+  const keeperDays = input('number', 13, { min: 1, max: 13, step: 1 });
+  const keeperRows = el('div'), keeperStatus = el('div', { role: 'status' });
+  let keeperKey, keeperSelection = new Set();
+  function drawKeeperRows() {
+    keeperRows.replaceChildren();
+    const s = read(), account = session().account, k = getKeeper(s, account);
+    if (!account || instancesAccount !== account) {
+      keeperRows.textContent = account ? '正在读取实例…' : '请先登录 AutoDL'; return;
+    }
+    for (const row of instanceRows.filter(r => ordinary(r.uuid))) {
+      const { uuid } = row, { gpu, count } = instanceDisplay(row);
+      const conflict = hasGpuTask(s, account, uuid, row.name);
+      const cb = input('checkbox', '', { checked: keeperSelection.has(uuid),
+        disabled: !!(k?.enabled || k?.cycle || k?.error || conflict),
+        onchange: () => cb.checked ? keeperSelection.add(uuid) : keeperSelection.delete(uuid) });
+      const { stoppedAt, due } = keeperInfo(row, Number(keeperDays.value));
+      let timing = row.status === 'running' ? '运行中，跳过' : '非正常关机状态，跳过';
+      if (row.status === 'shutdown') {
+        timing = !stoppedAt || stoppedAt > Date.now() + CLOCK_SKEW ? '无法确认关机时间，跳过' :
+          '已关机 ' + Math.max(0, Math.floor((Date.now() - stoppedAt) / DAY)) + ' 天' + (due ? ' · 达到保活条件' : '');
+      }
+      keeperRows.append(el('label', { class: 'check instance-option' }, cb,
+        el('span', { class: 'instance-detail' }, el('strong', {}, row.name || uuid),
+          el('span', { class: 'muted' }, gpu + ' × ' + count + ' · ' + (conflict ? '正在抢卡或克隆' : timing)))));
+    }
+    if (!keeperRows.childElementCount) keeperRows.textContent = '没有可选的普通容器实例';
+  }
+  const startKeeper = button('启用保活', safeAction(async () => {
+    const account = session().account, days = Number(keeperDays.value);
+    if (!account || account !== instancesAccount) throw new Error('账号已变化，请刷新列表');
+    const uuids = instanceRows.map(r => r.uuid).filter(uuid => keeperSelection.has(uuid));
+    if (!validDays(days)) throw new Error('连续关机天数须为 1 到 13 的整数');
+    if (!uuids.length) throw new Error('请勾选要保活的普通容器实例');
+    if (!window.confirm(`确认对选中的 ${uuids.length} 台实例启用自动保活？\n连续关机满 ${days} 天即可无卡开机并计费。确认运行至少 60 秒后复核关机。\n请勿同时使用其他保活任务。关闭页面或休眠可能导致持续计费。`)) return;
+    await update(s => {
+      if (account !== session().account) throw new Error('账号已变化，未启用保活');
+      if (instanceRows.some(r => uuids.includes(r.uuid) && hasGpuTask(s, account, r.uuid, r.name)))
+        throw new Error('所选实例正在抢卡或克隆，不能同时保活');
+      setKeeper(s, account, uuids, days);
+    });
+    notice(''); loop();
+  }), 'primary');
+  const stopKeeper = button('停止保活', safeAction(async () => {
+    const account = session().account;
+    await update(s => disableKeeper(s, account));
+    notice('');
+  }), 'danger');
+  const resetKeeper = button('已核对，解除保护', safeAction(async () => {
+    const account = session().account, current = getKeeper(read(), account);
+    if (!current?.error || !window.confirm('请在控制台核对实例状态、费用以及未完成的抢卡任务。解除保护后，冲突任务可能恢复执行。确认继续？')) return;
+    await update(s => {
+      const k = getKeeper(s, account);
+      if (k?.id === current.id && k.error) { k.error = false; k.message = '已手动核对，保活仍为停用状态'; }
+    });
+  }), 'danger');
+  views.keeper.className = 'keeper-view';
+  views.keeper.append(
+    section(null, '无卡保活', '仅处理勾选的普通容器。启用后尽快检查，空闲时每小时检查一次。达到天数后逐台无卡开机，确认运行至少 60 秒后复核关机。',
+      keeperStatus, label('连续关机天数', keeperDays),
+      el('p', { class: 'muted' }, '普通容器建议 13 天。潮汐算力仅保留 7 天，请设为更短的时间，例如 5 天。')),
+    el('div', { class: 'bar' }, el('strong', {}, '选择保活实例'), button('刷新列表', safeAction(loadInstances))),
+    keeperRows,
+    el('p', { class: 'notice' }, '无卡开机会计费。请保持登录、页面打开且电脑唤醒，勿同时使用云端保活。停止保活后，已开始的本轮仍会继续核实并关机。'),
+    el('div', { class: 'bar' }, startKeeper, stopKeeper, resetKeeper));
+  keeperDays.addEventListener('input', drawKeeperRows);
+  function renderKeeper(s, account) {
+    const k = getKeeper(s, account);
+    const status = k?.error ? '需核对' : k?.enabled ? '已启用' : k?.cycle ? '正在收尾' : '未启用';
+    if (k?.enabled || k?.cycle || k?.error) {
+      statusLine.textContent += ' · 保活' + status;
+      launcher.textContent += ' · 保活' + status;
+    }
+    const key = JSON.stringify([account, k?.id, k?.enabled, k?.cycle?.phase, k?.error]);
+    if (key !== keeperKey) {
+      keeperKey = key;
+      keeperDays.value = k?.days ?? 13;
+      keeperSelection = new Set(k?.uuids || []);
+      keeperDays.disabled = !!(k?.enabled || k?.cycle || k?.error);
+      startKeeper.hidden = keeperDays.disabled; stopKeeper.hidden = !k?.enabled; resetKeeper.hidden = !k?.error;
+      if (!views.keeper.hidden) {
+        drawKeeperRows();
+        if (k?.cycle?.phase === 'holding' || k?.lastSuccessAt || k?.error) autoLoad('instances', loadInstances, 0);
+      }
+    }
+    keeperStatus.className = k?.error ? 'notice danger' : 'status';
+    keeperStatus.textContent = [status, k?.message, k?.lastSuccessAt && '最近完成 ' + new Date(k.lastSuccessAt).toLocaleString(),
+      k?.enabled && !k.cycle && k.nextAt > 0 && '下次检查 ' + new Date(k.nextAt).toLocaleString()].filter(Boolean).join(' · ');
+  }
 
   const settings = read().settings;
   const interval = input('number', settings.intervalSeconds, { min: MIN_INTERVAL_SECONDS, step: 1 });
