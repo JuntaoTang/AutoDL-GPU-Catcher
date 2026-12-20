@@ -19,7 +19,7 @@ If the button does not appear, enable **Allow user scripts** or **Developer mode
 ## Usage
 
 - **Start an existing instance (抢开机):** Select your instances and start the task. Instances running without a GPU are shut down before attempting GPU startup.
-- **Create a new instance (抢新实例):** Choose regions, GPU models, GPU count, filters, and an image. Name and start the task. Each task creates one instance.
+- **Create a new instance (抢新实例):** Choose regions, GPU models, GPU count, filters, and an image. Name and start the task. Each task creates one instance. Drag selected region names or use the arrows to change their order. For the same GPU model, regions higher in the list have priority.
 - **Clone an instance (克隆):** Select the clone option under 抢开机 to copy the system and data disks. The source instance is shut down first.
 
 ## Notifications and runtime

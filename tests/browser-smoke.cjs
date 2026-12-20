@@ -50,6 +50,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
           if (body.region_sign_list.includes('west1')) data.push({ 'RTX 4090D': { idle: 4 } }); break;
         case '/api/v1/region/list': data = [
           { data_center: 'bj', region_name: '北京', region_sign: 'bj1', visible: 'all', used_for: 'all' },
+          { data_center: 'sh', region_name: '上海', region_sign: 'sh1', visible: 'all', used_for: 'all' },
           { data_center: 'west', region_name: '西北', region_sign: 'west1', visible: 'all', used_for: 'all' }]; break;
         case '/api/v1/image/all': data = [{ label_name: 'PyTorch', children: [{ label_name: '2.5', children: [
           { label_name: '3.12', children: [{ label_name: { uuid: 'base-1', v: '12.4', chip_corp: 'nvidia', cpu_arch: 'x86' } }] }] }] }]; break;
@@ -146,6 +147,7 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     assert.equal(await host.getByLabel('使用的镜像', { exact: true }).inputValue(), '');
     assert.equal(await host.getByLabel('570.10', { exact: true }).count(), 0);
     assert.equal(await host.getByRole('button', { name: '添加并启动新实例任务', exact: true }).isDisabled(), true);
+    await host.getByRole('button', { name: '上海', exact: true }).click();
     await host.getByRole('button', { name: '北京', exact: true }).click();
     await page.clock.runFor(300);
     await host.getByRole('button', { name: 'RTX 4090D', exact: true }).click();
@@ -158,11 +160,39 @@ const { VERSION, NAME, fresh } = require('../autodl-helper.user.js');
     fs.mkdirSync(path.join(__dirname, '../.research'), { recursive: true });
     await host.locator('.section:visible').first().scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(__dirname, '../.research/ui-regions.png') });
+
+    // 只改地区优先级时，沿用已选 GPU、驱动和镜像，不重复请求。
+    const handles = host.locator('.region-order .ordered .region-handle');
+    const beforeSort = calls.length;
+    async function dragRegion(from, to, cancel = false) {
+      await handles.nth(from).hover();
+      const box = await handles.nth(to).boundingBox();
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 8 });
+      if (cancel) await page.keyboard.press('Escape');
+      await page.mouse.up();
+    }
+    const originalOrder = ['1. 西北', '2. 上海', '3. 北京'];
+    assert.deepEqual(await handles.allTextContents(), originalOrder);
+    await dragRegion(2, 0, true);
+    assert.deepEqual(await handles.allTextContents(), originalOrder);
+    await dragRegion(2, 0);
+    assert.deepEqual(await handles.allTextContents(), ['1. 北京', '2. 西北', '3. 上海']);
+    await host.getByRole('button', { name: '上移西北', exact: true }).click();
+    assert.deepEqual(await handles.allTextContents(), ['1. 西北', '2. 北京', '3. 上海']);
+    await dragRegion(0, 2);
+    await page.clock.runFor(300);
+    assert.deepEqual(await handles.allTextContents(), ['1. 北京', '2. 上海', '3. 西北']);
+    assert.equal(calls.length, beforeSort);
+    assert.equal(await host.getByLabel('使用的镜像', { exact: true }).inputValue(), 'base-1');
+    await page.screenshot({ path: path.join(__dirname, '../.research/ui-region-sort.png') });
     await host.getByLabel('使用的镜像', { exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(__dirname, '../.research/ui-new.png') });
     await host.getByRole('button', { name: '添加并启动新实例任务', exact: true }).click();
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).tasks.some(t => t.kind === 'new'));
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('mock-gm-autodl-helper-v1')).tasks.find(t => t.kind === 'new'));
+    assert.deepEqual(saved.config.regions.map(r => r.name), ['北京', '上海', '西北']);
+    assert.deepEqual(saved.config.gpus, ['RTX 4090D', 'RTX 4090']);
     assert.equal(saved.config.driver.mode, 'exact');
     assert.equal(saved.config.minMemoryGb, 128);
     assert.equal(saved.config.minCpuCores, 25);
