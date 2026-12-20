@@ -573,6 +573,12 @@
     .section-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:650;margin:0 0 7px}.step{display:inline-flex;align-items:center;justify-content:center;width:23px;height:23px;flex:none;border-radius:7px;background:#e4edff;color:#225bd6;font-size:12px}
     .section .picks{margin:10px 0}.section label:last-child{margin-bottom:0}.section .grid label{margin:6px 0}.section fieldset{border:0;padding:0;margin:0;min-width:0}.section fieldset:disabled{opacity:.6}.section .ordered{background:#fff;border-radius:7px;padding:4px 7px}.section .ordered button{padding:2px 8px}
     .section-title + .muted{margin:0 0 10px}.section-footer{border-top:1px solid #e1e8f2;padding-top:12px;margin-top:12px}.section-footer button{width:100%;padding:9px}.picker-title{color:#4d5f7a;font-size:12px}
+    .region-handle{display:flex;align-items:center;gap:10px;min-height:30px;font-variant-numeric:tabular-nums}
+    .ordered:not(:only-child) .region-handle{cursor:grab;touch-action:none;user-select:none}
+    .ordered:not(:only-child) .region-handle::before{content:'';width:12px;height:18px;background:radial-gradient(circle,#7085a6 1.5px,transparent 1.7px) 0 0/6px 6px}
+    .region-order .ordered:not(:only-child):hover{outline:1px solid #c0d4fc}
+    .region-order .ordered.dragging{position:relative;z-index:1;box-shadow:0 4px 14px #18325d30;outline:2px solid #4675dc;background:#edf4ff;color:#1949b4}
+    .region-order .ordered.dragging .region-handle{cursor:grabbing}
     @media(max-width:520px){.grid{grid-template-columns:1fr;gap:0}.panel{right:12px;padding:14px}.top{top:-14px;margin:-14px -14px 10px;padding:14px 14px 0}}
     .instance-option{background:#fff;border:1px solid #e1e8f2;border-radius:9px;padding:10px;gap:4px}.instance-detail{display:flex;flex-direction:column;gap:3px;min-width:0}.instance-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}.state-badge{border-radius:5px;padding:1px 7px;background:#edf1f6;color:#61728c}.state-running{background:#e5f6eb;color:#18723b}.state-shutdown{background:#fdebed;color:#b32939}.driver-choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:10px 0}.driver-choices label.check{display:flex;align-items:center;gap:8px;margin:0;padding:8px 10px;min-height:38px;background:#fff;border:1px solid #d5dfeb;border-radius:7px;font-variant-numeric:tabular-nums}.driver-choices input[type=checkbox]{flex:none;margin:0}.driver-choices label:has(input:checked){background:#e8efff;border-color:#a7bff5}
   `);
@@ -710,17 +716,83 @@
       show('tasks'); loop();
     }), 'primary')));
 
-  function orderedPicker(title, onChange = () =&gt; {}) {
-    const selected = [], available = el('div', { class: 'picks' }), ordered = el('div'); let options = [];
+  // 拖动时只预览位置，松开才改优先级。取消和失去指针捕获时恢复原顺序。
+  function regionDrag(list, move) {
+    let cancel;
+    list.addEventListener('pointerdown', event =&gt; {
+      if (cancel || !event.isPrimary || event.button !== 0 || list.children.length &lt; 2) return;
+      const handle = event.target.closest('.region-handle');
+      if (!handle) return;
+      const row = handle.parentElement, rows = [...list.children], from = rows.indexOf(row);
+      const { pointerId, clientY } = event;
+      list.setPointerCapture(pointerId);
+      const positions = rows.map(r =&gt; r.getBoundingClientRect().top);
+      const scrollTop = panel.scrollTop;
+      let to = from;
+      row.classList.add('dragging');
+      function preview(e) {
+        if (e.pointerId !== pointerId) return;
+        const y = positions[from] + e.clientY - clientY + panel.scrollTop - scrollTop;
+        to = positions.reduce((best, top, i) =&gt; Math.abs(top - y) &lt; Math.abs(positions[best] - y) ? i : best, from);
+        rows.forEach((r, i) =&gt; {
+          const slot = i &gt; from &amp;&amp; i &lt;= to ? i - 1 : i &lt; from &amp;&amp; i &gt;= to ? i + 1 : i;
+          const top = r === row ? Math.max(positions[0], Math.min(positions.at(-1), y)) : positions[slot];
+          r.style.transform = 'translateY(' + (top - positions[i]) + 'px)';
+        });
+      }
+      function finish(e) {
+        if (e.pointerId !== pointerId) return;
+        if (e.type === 'pointerup') preview(e);
+        cancel();
+        if (e.type === 'pointerup') move(from, to);
+      }
+      function escape(e) {
+        if (e.key === 'Escape') { e.stopPropagation(); cancel(); }
+      }
+      cancel = () =&gt; {
+        window.removeEventListener('keydown', escape, true);
+        window.removeEventListener('blur', cancel);
+        list.onpointermove = list.onpointerup = list.onpointercancel = list.onlostpointercapture = null;
+        if (list.hasPointerCapture(pointerId)) list.releasePointerCapture(pointerId);
+        row.classList.remove('dragging');
+        rows.forEach(r =&gt; r.style.removeProperty('transform'));
+        cancel = null;
+      };
+      list.onpointermove = preview;
+      list.onpointerup = list.onpointercancel = list.onlostpointercapture = finish;
+      window.addEventListener('keydown', escape, true);
+      window.addEventListener('blur', cancel);
+    });
+    return () =&gt; cancel?.();
+  }
+  function orderedPicker(title, onChange = () =&gt; {}, { dragRegions = false } = {}) {
+    const selected = [], available = el('div', { class: 'picks' });
+    const ordered = el('div', { class: dragRegions ? 'region-order' : '', 'aria-live': 'polite' });
+    const cancelDrag = dragRegions &amp;&amp; regionDrag(ordered, move);
+    let options = [];
+    function move(from, to, arrow) {
+      if (from === to || to &lt; 0 || to &gt;= selected.length) return;
+      selected.splice(to, 0, ...selected.splice(from, 1));
+      renderOrder();
+      if (arrow !== undefined) ordered.children[to].querySelectorAll('button')[arrow].focus({ preventScroll: true });
+    }
+    function renderOrder() {
+      if (dragRegions) cancelDrag();
+      ordered.replaceChildren(...selected.map((o, i) =&gt; {
+        const name = el('span', { class: dragRegions ? 'region-handle' : '' }, `${i + 1}. ${o.name}`);
+        const up = button('↑', () =&gt; move(i, i - 1, 0)), down = button('↓', () =&gt; move(i, i + 1, 1));
+        up.setAttribute('aria-label', '上移' + o.name);
+        down.setAttribute('aria-label', '下移' + o.name);
+        return el('div', { class: 'ordered' }, name, up, down);
+      }));
+    }
     function render() {
       available.replaceChildren(...options.map(o =&gt; button(o.name, () =&gt; {
         const i = selected.findIndex(x =&gt; x.id === o.id);
         if (i &gt;= 0) selected.splice(i, 1); else selected.push(o);
         render(); onChange();
       }, selected.some(x =&gt; x.id === o.id) ? 'selected' : '')));
-      ordered.replaceChildren(...selected.map((o, i) =&gt; el('div', { class: 'ordered' }, el('span', {}, `${i + 1}. ${o.name}`),
-        button('↑', () =&gt; { if (i &gt; 0) { [selected[i - 1], selected[i]] = [selected[i], selected[i - 1]]; render(); } }),
-        button('↓', () =&gt; { if (i &lt; selected.length - 1) { [selected[i + 1], selected[i]] = [selected[i], selected[i + 1]]; render(); } }))));
+      renderOrder();
     }
     return { node: el('div', {}, el('div', { class: 'picker-title' }, title), available, ordered), get: () =&gt; clone(selected),
       setOptions(list) {
@@ -733,13 +805,13 @@
     resetImages('选择 GPU 后自动加载镜像'); resetDrivers(); refreshNewForm();
     if (gpuPicker.get().length) { autoLoad('drivers', loadDrivers); autoLoad('images', loadImages); }
   });
-  const regionPicker = orderedPicker('可选地区 · 多选，↑↓调整地区优先级', () =&gt; {
+  const regionPicker = orderedPicker('可多选。拖动下方地区名称或点击箭头排序，越靠前越优先。', () =&gt; {
     gpuQueryGeneration++; gpuPicker.setOptions([]);
     cancelAuto('gpus');
     gpuHint.textContent = regionPicker.get().length ? '正在加载所选地区的 GPU…' : '请先选择地区。';
     refreshNewForm();
     if (regionPicker.get().length) autoLoad('gpus', loadRegionGpus);
-  });
+  }, { dragRegions: true });
   const taskName = input('text', '', { placeholder: '例如：训练任务 A' });
   const gpuCount = input('number', 1, { min: 1, step: 1 });
   const minMemory = input('number', 0, { min: 0, step: 'any' });
